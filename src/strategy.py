@@ -122,6 +122,15 @@ class StrategyManager:
         self.SIGNAL_COOLDOWN_MIN = 15
         self.MAX_DRIFT_ATR5 = 2.0           # قیمت زنده بیشتر از این‌قدر ATR(5m) از ورود دور شد → رد
         self.COUNTER_TREND_NOTE_IN_TYPE = True   # اگر ربات تلگرام ایراد گرفت False کن
+        self.GRADE_IN_TYPE = True           # رتبه و امتیاز کندل کنار Type در تلگرام بیاید (اگر ربات تلگرام ایراد گرفت False کن)
+
+        # ================= رتبه‌بندی سیگنال (A/B/C از ۱۲) =================
+        self.GRADE_MAX = 12
+        self.GRADE_A_MIN = 9                # A: حداقل ۹ از ۱۲ و امتیاز کندل ۵دقیقه حداقل ۴
+        self.GRADE_B_MIN = 7                # B: ۷ و ۸؛ کمتر = C
+        self.BREAK_KIND_POINTS = 2          # «بریک ← پولبک» ۲ امتیاز می‌گیرد، فیک‌بریک ۰ (طبق تجربه‌ی معامله‌گر: بریک تأییدشده قابل‌اعتمادتر است)
+        self.GOOD_RISK_ATR15 = 2.5          # ریسک ≤ این‌قدر ATR(15m) = ۱ امتیاز
+        self.GOOD_H1_Q = 0.5                # کندل ۱ساعته: بدنه (بریک) یا سایه‌ی رد کننده (فیک‌بریک) ≥ ۵۰٪ = ۱ امتیاز
 
         # ================= حد ضرر / هدف =================
         self.SL_ATR5_BUFFER = 0.5
@@ -147,6 +156,8 @@ class StrategyManager:
         self.seq = 0
         self.stats = {k: {'n': 0, 'tp': 0, 'sl': 0, 'r': 0.0} for k in ('کل', 'هم‌جهت', 'ضدروند')}
         self.flag_stats = {}
+        self.grade_stats = {}     # رتبه -> [تعداد, TP, جمع R]
+        self.kind_stats = {}      # نوع ستاپ (BREAK/FAKE/REJECT) -> [تعداد, TP, جمع R]
 
         # ---- سطوح (با بازخوانی خودکار) ----
         self._lv_mtime = None
@@ -513,6 +524,13 @@ class StrategyManager:
                 st['state'] = 'DEAD'
                 return
             st['h1_txt'] = f"{ctxt} → {_H1_TXT[res]}"
+            rng1 = max(c[3] - c[4], 1e-12)
+            if res == 'BREAK':
+                st['h1_q'] = abs(c[5] - c[2]) / rng1
+            elif st['orig_role'] == 'RES':
+                st['h1_q'] = (c[3] - max(c[2], c[5])) / rng1
+            else:
+                st['h1_q'] = (min(c[2], c[5]) - c[4]) / rng1
             if res == 'BREAK':
                 st['role'] = 'SUP' if st['orig_role'] == 'RES' else 'RES'
             st.update(state='WAIT_15M', kind=res, h1_close_ms=c[1], since_ms=c[1], checked_ms=c[1],
@@ -537,6 +555,10 @@ class StrategyManager:
                           c15_txt=f"{which}: {_ts(c[0])} UTC ({_tsi(c[0])} ایران) O{_fmt(c[2])} H{_fmt(c[3])} L{_fmt(c[4])} C{_fmt(c[5])}")
                 _log(f"✅ [{TAG}][{symbol}] تأیید ۱۵دقیقه ({_KIND_TXT[st['kind']]}) | {st['c15_txt']} | زون {self._zs(z)} | "
                      f"منتظر کندل تأیید ۵دقیقه")
+                return
+            if st['kind'] in ('FAKE', 'REJECT') and self._beyond(st['orig_role'], z, c[5]):
+                _log(f"❎ [{TAG}][{symbol}] {_KIND_TXT[st['kind']]} روی زون {self._zs(z)} شکست خورد: کلوز ۱۵دقیقه ({_fmt(c[5])}) دوباره از لبه‌ی دور زون رد شد؛ ستاپ باطل شد")
+                st['state'] = 'DEAD'
                 return
             if c[0] == st['c15_from']:
                 _log(f"⏳ [{TAG}][{symbol}] آخرین ۱۵دقیقه‌ی ساعت تأیید نکرد (C{_fmt(c[5])}) | زون {self._zs(z)} | منتظر بسته‌شدن کندل ۱۵دقیقه‌ی بعدی")
@@ -606,6 +628,9 @@ class StrategyManager:
         trade = self._build_trade(symbol, direction, entry, z, trig, atr5, atr15, targets)
         if trade is None:
             return None
+        grade = self._grade(st, ev, counter, trade, atr15)
+        g, gpts, gparts = grade
+        gtxt = f"رتبه {g} ({gpts}/{self.GRADE_MAX}: " + " ".join(f"{k}{v}" for k, v in gparts.items()) + ")"
 
         self.last_signal_ms[symbol] = now_ms
         self.seq += 1
@@ -617,17 +642,42 @@ class StrategyManager:
         rv = f"{ev['relvol']:.2f}x" if ev['relvol'] is not None else "—"
         _log(f"🏆 [{TAG}][{symbol}] {direction} Entry Triggered! #{sid} ({kind_t}){ctag} | تأیید ۱ساعته: {st.get('h1_txt', '—')} | تأیید ۱۵دقیقه: {st.get('c15_txt', '—')} | "
              f"کندل ۵دقیقه {_ts(trig[0])} UTC ({_tsi(trig[0])} ایران): O{_fmt(to)} H{_fmt(th)} L{_fmt(tl)} C{_fmt(tc)} | "
-             f"امتیاز {ev['score']}/۸ [{flags_txt}] | حجم {rv} | زون {self._zs(z)}")
-        _log(f"📒 JOURNAL | #{sid} | {symbol} | {direction} | {st['kind']} | امتیاز {ev['score']}/۸ [{flags_txt}] | حجم {rv} | "
+             f"امتیاز {ev['score']}/۸ [{flags_txt}] | حجم {rv} | {gtxt} | زون {self._zs(z)}")
+        _log(f"📒 JOURNAL | #{sid} | {symbol} | {direction} | {st['kind']} | امتیاز {ev['score']}/۸ [{flags_txt}] | {gtxt} | حجم {rv} | "
              f"سایه {ev['wick'] * 100:.0f}% بدنه {ev['body'] * 100:.0f}% | زون {self._zs(z)} | ورود {_fmt(entry)} SL {_fmt(trade['sl'])} "
              f"TP1 {_fmt(trade['tp1'])} TP2 {_fmt(trade['tp2']) if trade['tp2'] else '—'} | "
              f"ریسک {trade['risk'] / entry * 100:.2f}% = {trade['risk'] / atr15:.2f} ATR(15m) | {trade['room_txt']} | "
              f"روند {trend}{' (ضدروند)' if counter else ''} | {_ts(now_ms)} UTC")
-        self.send_signal(symbol, direction, entry, trade, counter, trend, ev)
-        self._track_add(sid, symbol, direction, entry, trade, trig[1], now_ms, counter, ev)
+        self.send_signal(symbol, direction, entry, trade, counter, trend, ev, grade)
+        self._track_add(sid, symbol, direction, entry, trade, trig[1], now_ms, counter, ev, g, st['kind'])
         self._block(symbol, z, now_ms)
         st['state'] = 'DEAD'
         return True
+
+    # ==========================================================
+    # رتبه‌بندی سیگنال
+    # ==========================================================
+    def _grade(self, st, ev, counter, trade, atr15):
+        """امتیاز از ۱۲: نوع ستاپ (بریک ۲، فیک‌بریک ۰)، کندل ۵دقیقه تا ۴ (۳→۱، ۴→۲، ۵→۳، ≥۶→۴)، هم‌جهت با روند ۲، TP1 کامل ۱.۵R ۱،
+        وجود TP2 ۱، ریسک مناسب ۱، کندل ۱ساعته‌ی قوی ۱. A فقط وقتی که امتیاز کندل ≥۴ باشد."""
+        sc = ev['score']
+        parts = {
+            'کندل': 4 if sc >= 6 else (3 if sc == 5 else (2 if sc == 4 else 1)),
+            'روند': 0 if counter else 2,
+            'TP1‌کامل': 1 if trade['r_tp1'] >= self.RR1 - 1e-6 else 0,
+            'TP2': 1 if trade['tp2'] else 0,
+            'ریسک': 1 if atr15 and trade['risk'] <= self.GOOD_RISK_ATR15 * atr15 else 0,
+            'کندل۱ساعته': 1 if st.get('h1_q', 0) >= self.GOOD_H1_Q else 0,
+            'نوع': self.BREAK_KIND_POINTS if st.get('kind') == 'BREAK' else 0,
+        }
+        pts = sum(parts.values())
+        if pts >= self.GRADE_A_MIN and sc >= 4:
+            g = 'A'
+        elif pts >= self.GRADE_B_MIN:
+            g = 'B'
+        else:
+            g = 'C'
+        return g, pts, parts
 
     # ==========================================================
     # حد ضرر / هدف
@@ -671,9 +721,13 @@ class StrategyManager:
         tp1 = entry - tp1_dist if direction == 'SHORT' else entry + tp1_dist
         return {'sl': sl, 'tp1': tp1, 'tp2': tp2_edge, 'risk': risk, 'r_tp1': tp1_dist / risk, 'room_txt': room_txt}
 
-    def send_signal(self, symbol, direction, entry, trade, counter=False, trend='', ev=None):
+    def send_signal(self, symbol, direction, entry, trade, counter=False, trend='', ev=None, grade=None):
         base = 'SELL' if direction == 'SHORT' else 'BUY'
-        typ = base + (' ⚠️ برخلاف روند ۴ساعته' if (counter and self.COUNTER_TREND_NOTE_IN_TYPE) else '')
+        gmark = {'A': '🟢', 'B': '🟡', 'C': '🔴'}
+        gt = ''
+        if grade and self.GRADE_IN_TYPE:
+            gt = f" | {gmark.get(grade[0], '')} {grade[0]} ({grade[1]}/{self.GRADE_MAX})" + (f" | کندل {ev['score']}/8" if ev else '')
+        typ = base + gt + (' ⚠️ برخلاف روند ۴ساعته' if (counter and self.COUNTER_TREND_NOTE_IN_TYPE) else '')
         note = (f"⚠️ برخلاف روند ۴ساعته ({'نزولی' if trend == 'DOWNTREND' else 'صعودی'}، EMA200) — تصمیم با خودت" if counter else '')
         signal = {
             'symbol': symbol, 'type': typ, 'direction': direction, 'entry_price': entry,
@@ -681,6 +735,7 @@ class StrategyManager:
             'take_profit_2': round(trade['tp2'], 4) if trade['tp2'] else 0, 'take_profit_3': 0,
             'strategy': f'{TAG}_1H_levels_15m_5m' + (' | ⚠️ برخلاف روند' if counter else ''),
             'note': note, 'counter_trend': counter, 'confirm_score': ev['score'] if ev else 0,
+            'grade': grade[0] if grade else '', 'grade_points': grade[1] if grade else 0,
         }
         _log(f"📤 [{TAG}][{symbol}] SIGNAL {typ} | Entry {_fmt(entry)} | SL {_fmt(trade['sl'])} | TP1 {_fmt(trade['tp1'])} ({trade['r_tp1']:.2f}R) | "
              f"TP2 {_fmt(trade['tp2']) if trade['tp2'] else '—'}")
@@ -702,11 +757,11 @@ class StrategyManager:
     # ==========================================================
     # ردیابی نتیجه‌ی سیگنال‌ها
     # ==========================================================
-    def _track_add(self, sid, symbol, direction, entry, trade, start_ms, now_ms, counter, ev):
+    def _track_add(self, sid, symbol, direction, entry, trade, start_ms, now_ms, counter, ev, grade='?', kind='?'):
         self.tracked.append({'id': sid, 'symbol': symbol, 'direction': direction, 'entry': entry, 'sl': trade['sl'],
                              'tp': trade['tp1'], 'risk': trade['risk'], 'r_tp': trade['r_tp1'], 'start_ms': start_ms,
                              'created_ms': now_ms, 'last_cm': start_ms, 'mfe': 0.0, 'mae': 0.0, 'status': 'OPEN',
-                             'counter': counter, 'flags': [k for k, v in ev['flags'].items() if v], 'score': ev['score']})
+                             'counter': counter, 'flags': [k for k, v in ev['flags'].items() if v], 'score': ev['score'], 'grade': grade, 'kind': kind})
 
     def _track_update(self, symbol, c5, now_ms):
         for t in self.tracked:
@@ -740,17 +795,29 @@ class StrategyManager:
                 s['n'] += 1
                 s['tp' if result == 'TP1' else 'sl'] += 1
                 s['r'] += r
+            gs = self.grade_stats.setdefault(t.get('grade', '?'), [0, 0, 0.0])
+            gs[0] += 1
+            gs[1] += 1 if result == 'TP1' else 0
+            gs[2] += r
+            ks = self.kind_stats.setdefault(t.get('kind', '?'), [0, 0, 0.0])
+            ks[0] += 1
+            ks[1] += 1 if result == 'TP1' else 0
+            ks[2] += r
             for f in (t['flags'] or ['بدون‌الگو']):
                 fs = self.flag_stats.setdefault(f, [0, 0])
                 fs[0] += 1
                 fs[1] += 1 if result == 'TP1' else 0
         _log(f"📒 RESULT | #{t['id']} | {t['symbol']} | {t['direction']}{' (ضدروند)' if t['counter'] else ''} | {result}"
-             f"{' (هر دو در یک کندل؛ SL فرض شد)' if ambiguous else ''} | R={r:+.2f} | امتیاز {t['score']} [{'+'.join(t['flags']) or '—'}] | "
+             f"{' (هر دو در یک کندل؛ SL فرض شد)' if ambiguous else ''} | R={r:+.2f} | {t.get('kind', '?')} | رتبه {t.get('grade', '?')} | امتیاز {t['score']} [{'+'.join(t['flags']) or '—'}] | "
              f"بیشترین پیشروی {t['mfe']:.2f}R / برگشت {t['mae']:.2f}R | مدت {(ms - t['created_ms']) / 3_600_000:.1f}h | "
              f"ورود {_fmt(t['entry'])} SL {_fmt(t['sl'])} TP {_fmt(t['tp'])}")
         parts = [f"{k}: {s['n']} معامله، وین‌ریت {s['tp'] / s['n'] * 100:.0f}%، جمع R {s['r']:+.2f}" for k, s in self.stats.items() if s['n']]
         if parts:
             _log(f"📈 آمار | " + " | ".join(parts))
+        if self.kind_stats:
+            _log("📈 نوع ستاپ | " + " ، ".join(f"{k}: {v[1]}/{v[0]} TP (جمع R {v[2]:+.2f})" for k, v in sorted(self.kind_stats.items())))
+        if self.grade_stats:
+            _log("📈 رتبه‌ها | " + " ، ".join(f"{k}: {v[1]}/{v[0]} TP (جمع R {v[2]:+.2f})" for k, v in sorted(self.grade_stats.items())))
         if self.flag_stats:
             _log("📈 الگوها | " + " ، ".join(f"{f}: {v[1]}/{v[0]} TP" for f, v in self.flag_stats.items()))
         self.tracked = [x for x in self.tracked if x['status'] == 'OPEN']
