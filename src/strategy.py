@@ -127,7 +127,7 @@ class StrategyManager:
         # ================= رتبه‌بندی سیگنال (A/B/C از ۱۲) =================
         self.GRADE_MAX = 12
         self.GRADE_A_MIN = 9                # A: حداقل ۹ از ۱۲ و امتیاز کندل ۵دقیقه حداقل ۴
-        self.GRADE_B_MIN = 7                # B: ۷ و ۸؛ کمتر = C
+        self.GRADE_B_MIN = 7                # B: ۷ و ۸ (با امتیاز کندل ≥۴)؛ بقیه = C
         self.BREAK_KIND_POINTS = 2          # «بریک ← پولبک» ۲ امتیاز می‌گیرد، فیک‌بریک ۰ (طبق تجربه‌ی معامله‌گر: بریک تأییدشده قابل‌اعتمادتر است)
         self.GOOD_RISK_ATR15 = 2.5          # ریسک ≤ این‌قدر ATR(15m) = ۱ امتیاز
         self.GOOD_H1_Q = 0.5                # کندل ۱ساعته: بدنه (بریک) یا سایه‌ی رد کننده (فیک‌بریک) ≥ ۵۰٪ = ۱ امتیاز
@@ -595,6 +595,30 @@ class StrategyManager:
             st['state'] = 'DEAD'
             return None
 
+        # ---- پولبک عمیق: کلوز ۱۵دقیقه داخل زون که از وسط زون گذشته → ستاپ می‌ماند ولی سیگنال متوقف می‌شود،
+        #      تا یک کندل ۱۵دقیقه‌ی بعدی دوباره بیرون زون (سمت معامله) ببندد ----
+        mid = (z['low'] + z['high']) / 2
+        for c in c15:
+            if c[1] <= max(st['since_ms'], st.get('deep_checked_ms', 0)):
+                continue
+            st['deep_checked_ms'] = c[1]
+            if st['role'] == 'RES':
+                deep, back = c[5] > mid, c[5] < z['low']
+            else:
+                deep, back = c[5] < mid, c[5] > z['high']
+            if deep and not st.get('paused'):
+                st['paused'] = True
+                _log(f"⏸️ [{TAG}][{symbol}] کلوز ۱۵دقیقه ({_fmt(c[5])}) داخل زون {self._zs(z)} از وسط زون گذشت؛ پولبک عمیق است | "
+                     f"سیگنال متوقف تا کندل ۱۵دقیقه‌ی بعدی دوباره بیرون زون ببندد")
+            elif back and st.get('paused'):
+                st['paused'] = False
+                st['checked_ms'] = max(st['checked_ms'], c[1])
+                _log(f"▶️ [{TAG}][{symbol}] کلوز ۱۵دقیقه ({_fmt(c[5])}) دوباره بیرون زون {self._zs(z)} بسته شد؛ منتظر کندل تأیید ۵دقیقه")
+        if st.get('paused'):
+            if c5:
+                st['checked_ms'] = max(st['checked_ms'], c5[-1][1])      # کندل‌های ۵دقیقه‌ی دوره‌ی توقف نادیده گرفته شوند
+            return None
+
         # ---- کندل تأیید ۵دقیقه ----
         best = None
         last_cm = st['checked_ms']
@@ -673,7 +697,7 @@ class StrategyManager:
         pts = sum(parts.values())
         if pts >= self.GRADE_A_MIN and sc >= 4:
             g = 'A'
-        elif pts >= self.GRADE_B_MIN:
+        elif pts >= self.GRADE_B_MIN and sc >= 4:
             g = 'B'
         else:
             g = 'C'
@@ -903,7 +927,7 @@ class StrategyManager:
         self.prev_scan[symbol] = {'levels': book, 'price': price, 'ms': now_ms}
 
         # --- لاگ وضعیت (کم‌تکرار) ---
-        sig = tuple((s['state'], s['kind'], s['role']) for s in lst)
+        sig = tuple((s['state'], s['kind'], s['role'], bool(s.get('paused'))) for s in lst)
         ls = self.last_status.get(symbol)
         if not ls or ls[0] != sig or now_ms - ls[1] >= self.STATUS_LOG_EVERY_SEC * 1000:
             self.last_status[symbol] = (sig, now_ms)
@@ -911,7 +935,7 @@ class StrategyManager:
             def _lv(b):
                 mark = ('▲مقاومت' if b['role'] == 'RES' else '▼حمایت') if b['active'] else ('ر' if b['role'] == 'RES' else 'ح')
                 return f"{mark} {self._zs(b)}"
-            parts = [f"{s['state']}/{s['kind'] or 'EVENT'} {s['role']} {self._zs(s['zone'])}" for s in lst]
+            parts = [f"{s['state']}/{s['kind'] or 'EVENT'} {s['role']} {self._zs(s['zone'])}" + (" ⏸متوقف" if s.get('paused') else "") for s in lst]
             _log(f"📊 [{TAG}] {symbol} — {trend} | قیمت {_fmt(price)} | سطوح ۱ساعته: "
                  + (" ، ".join(_lv(b) for b in sorted(book, key=lambda b: -b['low'])) or "—")
                  + " | ستاپ‌ها: " + (" || ".join(parts) if parts else "—"))
