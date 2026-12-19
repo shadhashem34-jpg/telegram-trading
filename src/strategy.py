@@ -1,4 +1,3 @@
-import asyncio
 import os
 import runpy
 import time
@@ -7,7 +6,7 @@ from logger import get_trading_logger
 
 logger = get_trading_logger()
 
-TAG = "V91"     # سطح دستی ۱ساعته → (بسته‌شدن کندل ۱ساعته: بریک/فیک‌بریک) → تأیید ۱۵دقیقه → کندل تأیید/ورود ۵دقیقه
+TAG = "V92"     # بریک‌اوت بدون تغییر؛ ریجکشن با دو کندل ۱ساعته
 
 _H1_TXT = {
     'BREAK': 'کلوز بیرون زون (شکست)',
@@ -450,6 +449,41 @@ class StrategyManager:
             return None
         return cur / (sum(prior) / len(prior))
 
+    def _eval_rejection_h1(self, role, z, c, prev, atr1h, relvol):
+        """امتیازدهی کندل دوم ۱ساعته با همان وزن‌ها/نسبت‌های تأیید ۵دقیقه؛ بدون الزام لمس مجدد زون."""
+        _, _, o, h, l, cl = c
+        rng = max(h - l, 1e-12)
+        if not atr1h or rng < self.MIN_RANGE_ATR5 * atr1h:
+            return None
+        body = abs(cl - o)
+        if role == 'RES':
+            if not (cl < z['low'] and cl < o): return None
+            wick = h - max(o, cl)
+            close_ext = (cl - l) / rng
+            engulf = bool(prev and prev[5] > prev[2] and o >= prev[5] and cl <= prev[2] and body >= abs(prev[5] - prev[2]))
+            shallow = h <= z['high'] + self.SHALLOW_ATR5 * atr1h
+            pen = h - z['low']
+        else:
+            if not (cl > z['high'] and cl > o): return None
+            wick = min(o, cl) - l
+            close_ext = (h - cl) / rng
+            engulf = bool(prev and prev[5] < prev[2] and o <= prev[5] and cl >= prev[2] and body >= abs(prev[5] - prev[2]))
+            shallow = l >= z['low'] - self.SHALLOW_ATR5 * atr1h
+            pen = z['high'] - l
+        flags = {'pin': wick / rng >= self.PIN_WICK_RATIO, 'engulf': engulf,
+                 'body': body / rng >= self.STRONG_BODY_RATIO,
+                 'close': close_ext <= self.CLOSE_EXTREME_RATIO, 'shallow': shallow,
+                 'vol': relvol is not None and relvol >= self.VOL_SPIKE_RATIO}
+        score = 2 * flags['pin'] + 2 * flags['engulf'] + flags['body'] + flags['close'] + flags['shallow'] + flags['vol']
+        return {'score': int(score), 'flags': flags, 'pen': pen, 'wick': wick / rng, 'body': body / rng, 'relvol': relvol}
+
+    def _relvol_h1(self, c1, i, v1):
+        cur = v1.get(c1[i][0])
+        prior = [v1.get(p[0]) for p in c1[max(0, i - self.VOL_LOOKBACK):i]]
+        prior = [v for v in prior if v is not None and v > 0]
+        if cur is None or len(prior) < 5: return None
+        return cur / (sum(prior) / len(prior))
+
     # ==========================================================
     # ماشین حالت: WAIT_15M -> ARMED -> سیگنال
     # ==========================================================
@@ -507,6 +541,17 @@ class StrategyManager:
             st['h1_checked_ms'] = c[1]
             res = self._classify_1h(st['role'], z, c, atr1h)
             ctxt = f"کندل ۱ساعته {_ts(c[0])} UTC ({_tsi(c[0])} ایران) O{_fmt(c[2])} H{_fmt(c[3])} L{_fmt(c[4])} C{_fmt(c[5])}"
+            first_reject = ((st['role'] == 'RES' and c[5] < z['low'] and c[5] < c[2]) or
+                            (st['role'] == 'SUP' and c[5] > z['high'] and c[5] > c[2]))
+            if res in ('FAKE', 'REJECT') and first_reject:
+                rng1 = max(c[3] - c[4], 1e-12)
+                h1q = ((c[3] - max(c[2], c[5])) / rng1 if st['role'] == 'RES'
+                       else (min(c[2], c[5]) - c[4]) / rng1)
+                st.update(state='WAIT_REJECT_2', kind='REJECT', h1_close_ms=c[1],
+                          first_reject_ms=c[1], since_ms=c[1], checked_ms=c[1], h1_q=h1q,
+                          h1_txt=f"{ctxt} → کندل اول ریجکشن")
+                _log(f"🪤 [{TAG}][{symbol}] کندل اول ریجکشن تأیید شد | {ctxt} | زون {self._zs(z)} | منتظر بسته‌شدن کندل ۱ساعته‌ی دوم")
+                return
             go = res in ('BREAK', 'FAKE') or (res == 'REJECT' and self.ALLOW_PLAIN_REJECT)
             if not go:
                 st['h1_n'] += 1
@@ -570,11 +615,47 @@ class StrategyManager:
     # ==========================================================
     # ماشین حالت: WAIT_1H -> WAIT_15M -> ARMED -> سیگنال
     # ==========================================================
-    def _advance(self, symbol, st, trend, price, h1c, c15, c5, v5, atr5, atr15, atr1h, targets, now_ms):
+    def _advance(self, symbol, st, trend, price, h1c, c15, c5, v5, v1h, atr5, atr15, atr1h, targets, now_ms):
         z = st['zone']
 
         if st['state'] == 'WAIT_1H':
             self._step_wait_1h(symbol, st, h1c, atr1h, now_ms)
+        if st['state'] == 'WAIT_REJECT_2':
+            second = next(((i, c) for i, c in enumerate(h1c) if c[1] > st['first_reject_ms']), None)
+            if second is None:
+                return None
+            i, trig = second
+            ev = self._eval_rejection_h1(st['role'], z, trig, h1c[i - 1] if i > 0 else None,
+                                         atr1h, self._relvol_h1(h1c, i, v1h))
+            if ev is None or ev['score'] < self.MIN_CONFIRM_SCORE:
+                score_txt = 'شرایط جهت/کلوز/رنج را نداشت' if ev is None else f"امتیاز {ev['score']}/۸؛ حداقل {self.MIN_CONFIRM_SCORE}"
+                _log(f"❎ [{TAG}][{symbol}] کندل دوم ۱ساعته ریجکشن تأیید نشد ({score_txt})؛ ستاپ حذف شد")
+                self._block(symbol, z, now_ms, self.SKIP_BLOCK_H)
+                st['state'] = 'DEAD'
+                return None
+            ev['path'] = 'H1_REJECTION'
+            direction = 'SHORT' if st['role'] == 'RES' else 'LONG'
+            counter = (direction == 'SHORT' and trend != 'DOWNTREND') or (direction == 'LONG' and trend != 'UPTREND')
+            entry = trig[5]
+            if now_ms - self.last_signal_ms.get(symbol, 0) < self.SIGNAL_COOLDOWN_MIN * 60_000:
+                _log(f"⏸️ [{TAG}][{symbol}] تأیید ریجکشن دیده شد ولی کول‌داون سیگنال فعال است")
+                return None
+            trade = self._build_trade(symbol, direction, entry, z, trig, atr5, atr15, targets)
+            if trade is None:
+                st['state'] = 'DEAD'; return None
+            grade = self._grade(st, ev, counter, trade, atr15)
+            g, gpts, _ = grade
+            flags_txt = "+".join(k for k, v in ev['flags'].items() if v) or "—"
+            self.last_signal_ms[symbol] = now_ms; self.seq += 1; sid = self.seq
+            rv = f"{ev['relvol']:.2f}x" if ev['relvol'] is not None else "—"
+            _, _, to, th, tl, tc = trig
+            _log(f"🏆 [{TAG}][{symbol}] {direction} Entry Triggered! #{sid} (ریجکشن دو کندل ۱ساعته) | "
+                 f"کندل دوم {_ts(trig[0])} UTC ({_tsi(trig[0])} ایران): O{_fmt(to)} H{_fmt(th)} L{_fmt(tl)} C{_fmt(tc)} | "
+                 f"امتیاز {ev['score']}/۸ [{flags_txt}] | حجم {rv} | رتبه {g} ({gpts}/{self.GRADE_MAX}) | زون {self._zs(z)}")
+            self.send_signal(symbol, direction, entry, trade, counter, trend, ev, grade)
+            self._track_add(sid, symbol, direction, entry, trade, trig[1], now_ms, counter, ev, g, 'REJECT')
+            self._block(symbol, z, now_ms); st['state'] = 'DEAD'; return True
+            return None
         if st['state'] == 'WAIT_15M':
             self._step_wait_15m(symbol, st, c15, atr15, now_ms)
         if st['state'] != 'ARMED':
@@ -757,7 +838,7 @@ class StrategyManager:
             'symbol': symbol, 'type': typ, 'direction': direction, 'entry_price': entry,
             'stop_loss': round(trade['sl'], 4), 'take_profit_1': round(trade['tp1'], 4),
             'take_profit_2': round(trade['tp2'], 4) if trade['tp2'] else 0, 'take_profit_3': 0,
-            'strategy': f'{TAG}_1H_levels_15m_5m' + (' | ⚠️ برخلاف روند' if counter else ''),
+            'strategy': (f'{TAG}_1H_rejection_2candles' if ev and ev.get('path') == 'H1_REJECTION' else f'{TAG}_1H_levels_15m_5m') + (' | ⚠️ برخلاف روند' if counter else ''),
             'note': note, 'counter_trend': counter, 'confirm_score': ev['score'] if ev else 0,
             'grade': grade[0] if grade else '', 'grade_points': grade[1] if grade else 0,
         }
@@ -872,6 +953,7 @@ class StrategyManager:
         c15 = _tail(m15, now_ms, 60)
         c5 = _tail(m5, now_ms, 80)
         v5 = dict(zip(m5['times'], m5.get('volumes', [])))
+        v1h = dict(zip(h1['times'], h1.get('volumes', [])))
         lst = self.setups.setdefault(symbol, [])
         open_n = lambda: len([x for x in lst if x['state'] != 'DEAD'])
 
@@ -919,7 +1001,7 @@ class StrategyManager:
         # --- پیشبرد ستاپ‌ها ---
         for st in lst:
             if st['state'] != 'DEAD':
-                self._advance(symbol, st, trend, price, h1c, c15, c5, v5, atr5, atr15, atr1h, book, now_ms)
+                self._advance(symbol, st, trend, price, h1c, c15, c5, v5, v1h, atr5, atr15, atr1h, book, now_ms)
         self.setups[symbol] = lst = [x for x in lst if x['state'] != 'DEAD']
 
         # --- نتیجه‌ی سیگنال‌های قبلی ---
