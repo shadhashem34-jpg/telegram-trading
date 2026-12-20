@@ -1,3 +1,4 @@
+import asyncio
 import os
 import runpy
 import time
@@ -130,6 +131,12 @@ class StrategyManager:
         self.BREAK_KIND_POINTS = 2          # «بریک ← پولبک» ۲ امتیاز می‌گیرد، فیک‌بریک ۰ (طبق تجربه‌ی معامله‌گر: بریک تأییدشده قابل‌اعتمادتر است)
         self.GOOD_RISK_ATR15 = 2.5          # ریسک ≤ این‌قدر ATR(15m) = ۱ امتیاز
         self.GOOD_H1_Q = 0.5                # کندل ۱ساعته: بدنه (بریک) یا سایه‌ی رد کننده (فیک‌بریک) ≥ ۵۰٪ = ۱ امتیاز
+        self.A_MIN_TP1_R = 1.3              # رتبه‌ی A فقط وقتی که TP1 حداقل این‌قدر R باشد (TP1 کوتاه‌شده توسط مانع → حداکثر B)
+
+        # ================= سطح مهم (در levels.py: [پایین, بالا, 'major']) =================
+        self.MAJOR_ROOM_R = 1.5             # اگر سطح مهم در جهت معامله نزدیک‌تر از این‌قدر R (از ورود) باشد → اقدام زیر؛ ۰ = خاموش
+        self.MAJOR_ACTION = 'reject'        # 'reject' = سیگنال داده نشود | 'penalty' = سیگنال داده شود ولی امتیاز رتبه کم شود
+        self.MAJOR_PENALTY_POINTS = 2       # فقط در حالت penalty
 
         # ================= حد ضرر / هدف =================
         self.SL_ATR5_BUFFER = 0.5
@@ -243,6 +250,7 @@ class StrategyManager:
     def _get_levels(self, symbol):
         out = []
         for item in self.levels.get(symbol, []):
+            major = False
             try:
                 if isinstance(item, (int, float)):
                     c = float(item)
@@ -250,11 +258,12 @@ class StrategyManager:
                     lo, hi = c - w, c + w
                 else:
                     lo, hi = float(item[0]), float(item[1])
+                    major = len(item) > 2 and str(item[2]).strip().lower() in ('major', 'm', 'مهم')
             except Exception:
                 continue
             if lo > hi:
                 lo, hi = hi, lo
-            out.append({'low': lo, 'high': hi, 'mid': (lo + hi) / 2})
+            out.append({'low': lo, 'high': hi, 'mid': (lo + hi) / 2, 'major': major})
         out.sort(key=lambda b: b['low'])
         return out
 
@@ -682,7 +691,8 @@ class StrategyManager:
     # ==========================================================
     def _grade(self, st, ev, counter, trade, atr15):
         """امتیاز از ۱۲: نوع ستاپ (بریک ۲، فیک‌بریک ۰)، کندل ۵دقیقه تا ۴ (۳→۱، ۴→۲، ۵→۳، ≥۶→۴)، هم‌جهت با روند ۲، TP1 کامل ۱.۵R ۱،
-        وجود TP2 ۱، ریسک مناسب ۱، کندل ۱ساعته‌ی قوی ۱. A فقط وقتی که امتیاز کندل ≥۴ باشد."""
+        وجود TP2 ۱، ریسک مناسب ۱، کندل ۱ساعته‌ی قوی ۱ (در حالت penalty: سطح مهم نزدیک −۲).
+        A فقط وقتی که امتیاز کندل ≥۴ و TP1 حداقل ۱.۳R باشد."""
         sc = ev['score']
         parts = {
             'کندل': 4 if sc >= 6 else (3 if sc == 5 else (2 if sc == 4 else 1)),
@@ -693,8 +703,10 @@ class StrategyManager:
             'کندل۱ساعته': 1 if st.get('h1_q', 0) >= self.GOOD_H1_Q else 0,
             'نوع': self.BREAK_KIND_POINTS if st.get('kind') == 'BREAK' else 0,
         }
-        pts = sum(parts.values())
-        if pts >= self.GRADE_A_MIN and sc >= 4:
+        if trade.get('major') and self.MAJOR_ACTION == 'penalty':
+            parts['سطح‌مهم'] = -self.MAJOR_PENALTY_POINTS
+        pts = max(0, sum(parts.values()))
+        if pts >= self.GRADE_A_MIN and sc >= 4 and trade['r_tp1'] >= self.A_MIN_TP1_R - 1e-6:
             g = 'A'
         elif pts >= self.GRADE_B_MIN and sc >= 4:
             g = 'B'
@@ -719,6 +731,24 @@ class StrategyManager:
         if risk <= 0:
             return None
 
+        # سطح مهم نزدیک در جهت معامله؟
+        major = None
+        if self.MAJOR_ROOM_R:
+            if direction == 'SHORT':
+                ahead = [b for b in targets if b.get('major') and b['high'] < entry - 1e-9 and b['mid'] < z['low']]
+                nb = max(ahead, key=lambda b: b['high']) if ahead else None
+                md = (entry - nb['high']) if nb else None
+            else:
+                ahead = [b for b in targets if b.get('major') and b['low'] > entry + 1e-9 and b['mid'] > z['high']]
+                nb = min(ahead, key=lambda b: b['low']) if ahead else None
+                md = (nb['low'] - entry) if nb else None
+            if nb is not None and md < self.MAJOR_ROOM_R * risk:
+                major = {'low': nb['low'], 'high': nb['high'], 'dist_r': md / risk}
+                if self.MAJOR_ACTION == 'reject':
+                    _log(f"🚫 [{TAG}][{symbol}] {direction} روی {self._zs(z)} رد شد: سطح مهم {self._zs(nb)} فقط {md / risk:.2f}R آن‌طرف‌تر است "
+                         f"(حداقل {self.MAJOR_ROOM_R}R لازم است)")
+                    return None
+
         # نزدیک‌ترین سطوح در جهت معامله (لبه‌ی نزدیک به قیمت)
         if direction == 'SHORT':
             edges = sorted({b['high'] for b in targets if b['high'] < entry - 1e-9 and b['mid'] < z['low']}, reverse=True)
@@ -742,7 +772,9 @@ class StrategyManager:
             else:
                 tp2_edge = edges[0]
         tp1 = entry - tp1_dist if direction == 'SHORT' else entry + tp1_dist
-        return {'sl': sl, 'tp1': tp1, 'tp2': tp2_edge, 'risk': risk, 'r_tp1': tp1_dist / risk, 'room_txt': room_txt}
+        if major:
+            room_txt += f" | ⚠️ سطح مهم {_fmt(major['low'])}–{_fmt(major['high'])} در {major['dist_r']:.2f}R"
+        return {'sl': sl, 'tp1': tp1, 'tp2': tp2_edge, 'risk': risk, 'r_tp1': tp1_dist / risk, 'room_txt': room_txt, 'major': major}
 
     def send_signal(self, symbol, direction, entry, trade, counter=False, trend='', ev=None, grade=None):
         base = 'SELL' if direction == 'SHORT' else 'BUY'
@@ -750,7 +782,8 @@ class StrategyManager:
         gt = ''
         if grade and self.GRADE_IN_TYPE:
             gt = f" | {gmark.get(grade[0], '')} {grade[0]} ({grade[1]}/{self.GRADE_MAX})" + (f" | کندل {ev['score']}/8" if ev else '')
-        typ = base + gt + (' ⚠️ برخلاف روند ۴ساعته' if (counter and self.COUNTER_TREND_NOTE_IN_TYPE) else '')
+        mt = ' ⚠️ نزدیک سطح مهم' if trade.get('major') else ''
+        typ = base + gt + mt + (' ⚠️ برخلاف روند ۴ساعته' if (counter and self.COUNTER_TREND_NOTE_IN_TYPE) else '')
         note = (f"⚠️ برخلاف روند ۴ساعته ({'نزولی' if trend == 'DOWNTREND' else 'صعودی'}، EMA200) — تصمیم با خودت" if counter else '')
         signal = {
             'symbol': symbol, 'type': typ, 'direction': direction, 'entry_price': entry,
@@ -860,4 +893,81 @@ class StrategyManager:
 
         now_ms = self._now_ms()
         price = m5['price']
-        trend = "UPTREND" if price > 
+        trend = "UPTREND" if price > h4['ema_200'] else "DOWNTREND"
+        atr5, atr15, atr1h = m5['atr'], m15['atr'], h1['atr']
+
+        book = self._get_levels(symbol)
+        self._pick_active(book, price)
+        self._check_warnings(symbol, book, price, now_ms)
+
+        h1c = _tail(h1, now_ms, 30)
+        c15 = _tail(m15, now_ms, 60)
+        c5 = _tail(m5, now_ms, 80)
+        v5 = dict(zip(m5['times'], m5.get('volumes', [])))
+        lst = self.setups.setdefault(symbol, [])
+        open_n = lambda: len([x for x in lst if x['state'] != 'DEAD'])
+
+        # --- رویدادهای جدید ---
+        prev = self.prev_scan.get(symbol)
+        if not prev:
+            # دیپلوی/ری‌استارت/بازخوانی سطوح: اگر قیمت همین الان داخل یک زون است، همان لحظه به‌عنوان رویداد ثبت می‌شود
+            # و منتظر بسته‌شدن کندل ۱ساعته می‌ماند (بقیه‌ی مراحل مثل لمس عادی).
+            tol = price * self.START_INSIDE_TOL_PCT / 100
+            for lv in book:
+                if not (lv['low'] - tol <= price <= lv['high'] + tol):
+                    continue
+                if open_n() >= self.MAX_SETUPS:
+                    break
+                if any(not (lv['high'] < x['zone']['low'] - lv['high'] * 0.001 or lv['low'] > x['zone']['high'] + lv['high'] * 0.001)
+                       for x in lst if x['state'] != 'DEAD'):
+                    continue            # برای همین زون ستاپ باز داریم
+                if self._is_blocked(symbol, lv, now_ms):
+                    self._warn(symbol, ('blocked', round(lv['low'], 4)),
+                               f"قیمت داخل زون {self._zs(lv)} است ولی این زون به‌خاطر کول‌داون (سیگنال/انقضای اخیر) موقتاً بلاک است", now_ms)
+                    continue
+                role = self._side_from_history(lv, price, c5, c15)
+                lst.append(self._new_setup(symbol, lv, role, now_ms, price, now_ms, c15, atr15, True, 'ok',
+                                           f"شروع/بازخوانی سطوح: قیمت داخل زون ۱ساعته است ({'از پایین' if role == 'RES' else 'از بالا'} آمده)"))
+        else:
+            logged = 0
+            for lv, role, ev_ms in self._detect_events(symbol, prev, c5, price, now_ms):
+                # «عبور»: قیمت اسکن قبلی یک طرف زون بود و الان کامل آن طرف دیگر است (حتی اگر زون فعال/نزدیک‌ترین نبود)
+                passed = self._beyond(role, lv, price)
+                if not lv.get('active') and not passed:
+                    key = (symbol, round(lv['low'], 4))
+                    if logged < 5 and self.log_only_until.get(key, 0) <= now_ms:
+                        self.log_only_until[key] = now_ms + self.LOG_ONLY_COOLDOWN_H * 3_600_000
+                        logged += 1
+                        _log(f"📝 [{TAG}][{symbol}] سطح غیرفعال {'مقاومت' if role == 'RES' else 'حمایت'} {self._zs(lv)} در {_ts(ev_ms)} لمس شد | "
+                             f"قیمت {_fmt(price)} (فقط ثبت)")
+                    continue
+                if open_n() >= self.MAX_SETUPS:
+                    continue
+                ok, why = self._fresh_approach(lv, role, c15, atr15, ev_ms, price)
+                origin = (f"عبور/شکست احتمالی بین دو اسکن (قبلی {_fmt(prev['price'])} → الان {_fmt(price)})" if passed
+                          else f"لمس سطح در {_ts(ev_ms)} UTC")
+                lst.append(self._new_setup(symbol, lv, role, ev_ms, price, now_ms, c15, atr15, ok, why, origin))
+
+        # --- پیشبرد ستاپ‌ها ---
+        for st in lst:
+            if st['state'] != 'DEAD':
+                self._advance(symbol, st, trend, price, h1c, c15, c5, v5, atr5, atr15, atr1h, book, now_ms)
+        self.setups[symbol] = lst = [x for x in lst if x['state'] != 'DEAD']
+
+        # --- نتیجه‌ی سیگنال‌های قبلی ---
+        self._track_update(symbol, c5, now_ms)
+        self.prev_scan[symbol] = {'levels': book, 'price': price, 'ms': now_ms}
+
+        # --- لاگ وضعیت (کم‌تکرار) ---
+        sig = tuple((s['state'], s['kind'], s['role'], bool(s.get('paused'))) for s in lst)
+        ls = self.last_status.get(symbol)
+        if not ls or ls[0] != sig or now_ms - ls[1] >= self.STATUS_LOG_EVERY_SEC * 1000:
+            self.last_status[symbol] = (sig, now_ms)
+
+            def _lv(b):
+                mark = ('▲مقاومت' if b['role'] == 'RES' else '▼حمایت') if b['active'] else ('ر' if b['role'] == 'RES' else 'ح')
+                return f"{mark} {self._zs(b)}"
+            parts = [f"{s['state']}/{s['kind'] or 'EVENT'} {s['role']} {self._zs(s['zone'])}" + (" ⏸متوقف" if s.get('paused') else "") for s in lst]
+            _log(f"📊 [{TAG}] {symbol} — {trend} | قیمت {_fmt(price)} | سطوح ۱ساعته: "
+                 + (" ، ".join(_lv(b) for b in sorted(book, key=lambda b: -b['low'])) or "—")
+                 + " | ستاپ‌ها: " + (" || ".join(parts) if parts else "—"))
