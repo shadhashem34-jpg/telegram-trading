@@ -37,14 +37,21 @@ def _fmt(p):
 
 
 def _extract_candles(tf_data):
+    """Auto-detect candle list inside get_tf_data output; logs keys if not found."""
     if tf_data is None:
         return []
-    for key in ("candles", "candle_list", "data", "list", "klines"):
-        raw = tf_data.get(key)
-        if raw:
-            return raw
     if isinstance(tf_data, (list, tuple)):
         return list(tf_data)
+    if isinstance(tf_data, dict):
+        best, best_n = [], 0
+        for v in tf_data.values():
+            if isinstance(v, (list, tuple)) and len(v) > best_n:
+                first = v[0] if len(v) else None
+                if isinstance(first, (list, tuple)) and len(first) >= 6:
+                    best, best_n = list(v), len(v)
+        if best:
+            return best
+        _log(f"[{TAG}] keys in tf_data: {list(tf_data.keys())}")
     return []
 
 
