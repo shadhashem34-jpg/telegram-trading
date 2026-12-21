@@ -22,6 +22,7 @@ load_dotenv()
 
 from telegram_handler import TelegramBot
 from strategy import StrategyManager
+from strategy_ema import EmaAtrStrategy
 from data_handler import MarketDataHandler
 from reporting import ReportingSystem
 from logger import setup_logging
@@ -38,6 +39,7 @@ class TradingBot:
         self.strategy_manager = None
         self.telegram_bot = None
         self.reporting = None
+        self.ema_strategy = None
 
     async def initialize(self):
         self.market_data = MarketDataHandler()
@@ -55,12 +57,17 @@ class TradingBot:
         self.strategy_manager.telegram_bot = self.telegram_bot
         self.strategy_manager.market_data = self.market_data
 
+        # 🟦 اتصال استراتژی دوم: EMA/ATR
+        self.ema_strategy = EmaAtrStrategy(self.market_data)
+        self.ema_strategy.telegram_bot = self.telegram_bot
+
         logger.info("✅ All components connected successfully")
 
     async def run_components(self):
         tasks = [
             asyncio.create_task(self.telegram_bot.start(), name="telegram"),
             asyncio.create_task(self.strategy_manager.start_monitoring(), name="strategy"),
+            asyncio.create_task(self.ema_strategy.start_monitoring(), name="ema_strategy"),
             asyncio.create_task(self.market_data.start_data_collection(), name="data"),
             # FIX: منتظر سیگنال خاموش‌شدن (SIGINT/SIGTERM)
             asyncio.create_task(self.shutdown_event.wait(), name="shutdown"),
@@ -95,7 +102,8 @@ class TradingBot:
 
     async def stop(self):
         logger.info("🛑 Shutting down...")
-        for name, component in [("telegram", self.telegram_bot), ("strategy", self.strategy_manager), ("data", self.market_data)]:
+        for name, component in [("telegram", self.telegram_bot), ("strategy", self.strategy_manager),
+                                 ("data", self.market_data), ("ema_strategy", self.ema_strategy)]:
             if component is None:
                 continue
             try:
