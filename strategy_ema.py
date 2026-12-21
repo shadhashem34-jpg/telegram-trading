@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """
-استراتژی EMA 50/200 + استاپ/تارگت ATR — کامپوننت مستقل
-سیگنال: کراس EMA سریع از روی کند (کلوز کندل ۱ساعته) → پیام به تلگرام با همان فرمت V91
-استاپ = 2×ATR ، تارگت ساختاری بر اساس سطوح سوئینگ چارت
+EMA 50/200 + ATR stop/target strategy - standalone component
+Signal: EMA fast/slow cross on 1h candle close -> telegram message (same format as V91)
+Stop = 2xATR, targets = structural swing levels
 """
 import asyncio
 import os
@@ -10,16 +10,16 @@ from datetime import datetime, timezone
 
 TAG = "EMA_ATR"
 
-# ── تنظیمات (قابل تغییر با متغیرهای محیطی Deplexo) ──
+# Settings (configurable via Deplexo environment variables)
 FAST_LEN   = int(os.getenv("EMA_FAST", "50"))
 SLOW_LEN   = int(os.getenv("EMA_SLOW", "200"))
 ATR_LEN    = int(os.getenv("EMA_ATR_LEN", "14"))
 SL_MULT    = float(os.getenv("EMA_SL_MULT", "2.0"))
 TP_MULT    = float(os.getenv("EMA_TP_MULT", "3.0"))
-TF_MIN     = os.getenv("EMA_TF", "60")            # تایم‌فریم سیگنال (۶۰ = ۱ ساعته)
+TF_MIN     = os.getenv("EMA_TF", "60")
 SYMBOLS    = [s.strip() for s in os.getenv("EMA_SYMBOLS", "BTCUSDT").split(",") if s.strip()]
-POLL_SEC   = int(os.getenv("EMA_POLL_SEC", "60")) # فاصله‌ی بررسی
-TRADE_BOTH = os.getenv("EMA_BOTH_DIR", "1") == "1"  # 1 = لانگ و شورت، 0 = فقط لانگ
+POLL_SEC   = int(os.getenv("EMA_POLL_SEC", "60"))
+TRADE_BOTH = os.getenv("EMA_BOTH_DIR", "1") == "1"
 
 
 def _log(msg):
@@ -28,7 +28,7 @@ def _log(msg):
 
 def _fmt(p):
     if p is None:
-        return "—"
+        return "---"
     if p >= 100:
         return f"{p:.2f}"
     if p >= 1:
@@ -37,16 +37,12 @@ def _fmt(p):
 
 
 def _extract_candles(tf_data):
-    """از خروجی market_data.get_tf_data لیست کندل‌های بسته‌شده را بیرون می‌کشد.
-    فرمت مورد انتظار بر اساس V91: هر کندل (c[1]=زمان باز شدن ms، c[2]=O، c[3]=H، c[4]=L، c[5]=C)
-    اگر کلیدها متفاوت بود، فقط همین تابع را تنظیم کن."""
     if tf_data is None:
         return []
     for key in ("candles", "candle_list", "data", "list", "klines"):
         raw = tf_data.get(key)
         if raw:
             return raw
-    # اگر خود tf_data لیست بود
     if isinstance(tf_data, (list, tuple)):
         return list(tf_data)
     return []
@@ -55,11 +51,10 @@ def _extract_candles(tf_data):
 class EmaAtrStrategy:
     def __init__(self, market_data):
         self.market_data = market_data
-        self.telegram_bot = None          # توسط bot.py وصل می‌شود
-        self.last_signal_ms = {}          # symbol -> آخرین کندلی که برایش سیگنال فرستادیم
+        self.telegram_bot = None
+        self.last_signal_ms = {}
         self._task = None
 
-    # ── محاسبات اندیکاتور (بدون کتابخانه‌ی خارجی) ──
     @staticmethod
     def _ema(values, length):
         if len(values) < length:
@@ -86,8 +81,6 @@ class EmaAtrStrategy:
 
     @staticmethod
     def _find_swings(candles, k=3):
-        """سقف‌ها و کف‌های سوئینگ (پیوت فرکتالی): کندلی که k کندل دو طرفش پایین‌تر/بالاتر باشد.
-        خروجی: (لیست سقف‌های سوئینگ، لیست کف‌های سوئینگ) به‌صورت (زمان_ms، قیمت)"""
         highs, lows = [], []
         n = len(candles)
         for i in range(k, n - k):
@@ -104,7 +97,7 @@ class EmaAtrStrategy:
         candles = _extract_candles(tf_data)
         need = max(SLOW_LEN, ATR_LEN + 1) + 5
         if len(candles) < need:
-            _log(f"⚠️ [{TAG}][{symbol}] دیتا کافی نیست: {len(candles)}/{need} کندل")
+            _log(f"[{TAG}][{symbol}] data short: {len(candles)}/{need}")
             return
 
         closes = [c[5] for c in candles[-(SLOW_LEN + ATR_LEN + 60):]]
@@ -120,7 +113,7 @@ class EmaAtrStrategy:
         last_i = n - 1
         last_ms = tm[last_i]
         if self.last_signal_ms.get(symbol) == last_ms:
-            return  # این کندل قبلاً چک شده
+            return
 
         prev_i = last_i - 1
         crossed_up   = ef[prev_i] <= es[prev_i] and ef[last_i] > es[last_i]
@@ -130,13 +123,12 @@ class EmaAtrStrategy:
             return
 
         if not TRADE_BOTH and crossed_down:
-            _log(f"[{TAG}][{symbol}] کراس نزولی (شورت غیرفعال) — نادیده گرفته شد")
+            _log(f"[{TAG}][{symbol}] down cross ignored")
             self.last_signal_ms[symbol] = last_ms
             return
 
         atr = self._atr(candles, ATR_LEN)
         if not atr or atr <= 0:
-            _log(f"⚠️ [{TAG}][{symbol}] ATR نامعتبر")
             return
 
         entry = closes[last_i]
@@ -145,11 +137,8 @@ class EmaAtrStrategy:
         tp_atr = entry + atr * TP_MULT if crossed_up else entry - atr * TP_MULT
         stop_dist = abs(entry - sl)
 
-        # ── تارگت ساختاری: سطوح سوئینگ مقابلِ جهت معامله ──
-        # TP1: نزدیک‌ترین سطح مقاومت/حمایت جلوی مسیر — اگر قبل از تارگت ATR باشد، همان‌جا کپ می‌شود
-        # TP2: فقط اگر سطح بعدی در فاصله‌ای باشد که نسبت R:R معنادار بدهد (فضای چارت اجازه بدهد)
         highs, lows = self._find_swings(candles, k=3)
-        buf = atr * 0.25   # کمی قبل از سطح بسته می‌شود، نه دقیقاً روی آن
+        buf = atr * 0.25
         notes_struct = []
         if crossed_up:
             levels = sorted(h for _, h in highs if h > entry + atr * 0.5)
@@ -160,26 +149,63 @@ class EmaAtrStrategy:
             tp1_struct = levels[0] + buf if levels else None
             tp2_struct = levels[1] + buf if len(levels) > 1 else None
 
-        # TP1 نهایی: مینیممِ (تارگت ATR، سطح ساختاری نزدیک) — ولی فقط اگر حداقل 1R فضا بماند
         tp1 = tp_atr
         if tp1_struct is not None:
             if (crossed_up and tp1_struct < tp_atr) or (not crossed_up and tp1_struct > tp_atr):
                 if abs(tp1_struct - entry) >= stop_dist * 1.0:
                     tp1 = tp1_struct
-                    notes_struct.append(f"TP1 کپ‌شده روی سطح ساختاری {_fmt(tp1_struct)}")
+                    notes_struct.append(f"TP1 structural {_fmt(tp1_struct)}")
                 else:
-                    notes_struct.append(f"⚠️ سطح ساختاری {_fmt(tp1_struct)} خیلی نزدیک است (<1R)؛ TP1 روی ATR ماند")
+                    notes_struct.append(f"structural level {_fmt(tp1_struct)} too close (<1R); TP1 kept at ATR")
 
-        # TP2: سطح ساختاری بعدی — فقط اگر حداقل 2R از ورود فاصله داشته باشد (فضای حرکت وجود دارد)
         tp2 = None
         if tp2_struct is not None and abs(tp2_struct - entry) >= stop_dist * 2.0:
             tp2 = tp2_struct
-            notes_struct.append(f"TP2 ساختاری {_fmt(tp2_struct)} (فضای چارت کافی است)")
+            notes_struct.append(f"TP2 structural {_fmt(tp2_struct)}")
         elif tp2_struct is not None:
-            notes_struct.append(f"سطح بعدی {_fmt(tp2_struct)} نزدیک‌تر از 2R است؛ TP2 تنظیم نشد")
+            notes_struct.append(f"next level {_fmt(tp2_struct)} closer than 2R; no TP2")
         else:
-            notes_struct.append("سطح ساختاری دومی در مسیر نیست؛ TP2 ندارد")
+            notes_struct.append("no second structural level; no TP2")
 
         signal = {
             'symbol': symbol,
-            '
+            'type': ("EMA | " + ('BUY' if crossed_up else 'SELL')),
+            'direction': direction,
+            'entry_price': entry,
+            'stop_loss': round(sl, 6),
+            'take_profit_1': round(tp1, 6),
+            'take_profit_2': round(tp2, 6) if tp2 else 0,
+            'take_profit_3': 0,
+            'strategy': f'{TAG}_1h_ema{FAST_LEN}-{SLOW_LEN}_atr{ATR_LEN}',
+            'note': f'EMA{FAST_LEN} {"above" if crossed_up else "below"} EMA{SLOW_LEN} (1h close) | SL {SL_MULT}xATR | ' + ' | '.join(notes_struct),
+            'counter_trend': False,
+            'confirm_score': 0,
+            'grade': '',
+            'grade_points': 0,
+        }
+        self.last_signal_ms[symbol] = last_ms
+        _log(f"[{TAG}][{symbol}] SIGNAL {signal['type']} | Entry {_fmt(entry)} | SL {_fmt(sl)} | TP1 {_fmt(tp1)} | TP2 {_fmt(tp2) if tp2 else '-'}")
+
+        if not self.telegram_bot:
+            _log(f"[{TAG}][{symbol}] telegram_bot not set; signal not sent")
+            return signal
+        try:
+            await self.telegram_bot.send_signal(signal)
+            _log(f"[{TAG}][{symbol}] signal sent to telegram")
+        except Exception as e:
+            _log(f"[{TAG}][{symbol}] telegram send failed: {e!r}")
+        return signal
+
+    async def start_monitoring(self):
+        _log(f"[{TAG}] monitoring started | symbols: {SYMBOLS} | tf: {TF_MIN}m | EMA {FAST_LEN}/{SLOW_LEN} | SL {SL_MULT}xATR")
+        while True:
+            for symbol in SYMBOLS:
+                try:
+                    await self._check_symbol(symbol)
+                except Exception as e:
+                    _log(f"[{TAG}][{symbol}] check error: {e!r}")
+            await asyncio.sleep(POLL_SEC)
+
+    def stop(self):
+        if self._task:
+            self._task.cancel()
