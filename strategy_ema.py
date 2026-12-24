@@ -37,21 +37,28 @@ def _fmt(p):
 
 
 def _extract_candles(tf_data):
-    """Auto-detect candle list inside get_tf_data output; logs keys if not found."""
+    """Build candle tuples from get_tf_data output.
+    Supports column-style dict (times/opens/highs/lows/closes) and list-of-candles."""
     if tf_data is None:
         return []
     if isinstance(tf_data, (list, tuple)):
         return list(tf_data)
     if isinstance(tf_data, dict):
+        times  = tf_data.get("times") or tf_data.get("ms")
+        opens  = tf_data.get("opens")
+        highs  = tf_data.get("highs")
+        lows   = tf_data.get("lows")
+        closes = tf_data.get("closes")
+        if times and opens and highs and lows and closes:
+            n = min(len(times), len(opens), len(highs), len(lows), len(closes))
+            return [(times[i], times[i], opens[i], highs[i], lows[i], closes[i]) for i in range(n)]
         best, best_n = [], 0
         for v in tf_data.values():
             if isinstance(v, (list, tuple)) and len(v) > best_n:
                 first = v[0] if len(v) else None
                 if isinstance(first, (list, tuple)) and len(first) >= 6:
                     best, best_n = list(v), len(v)
-        if best:
-            return best
-        _log(f"[{TAG}] keys in tf_data: {list(tf_data.keys())}")
+        return best
     return []
 
 
